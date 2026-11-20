@@ -1,3 +1,4 @@
+ 
 /*
   Meridian Screen
   Waveshare ESP32-S3-Touch-LCD-7, 8MB flash, 8MB PSRAM, 800x480.
@@ -56,7 +57,7 @@
 #define EXIO_LCD_RST 3
 #define EXIO_SD_CS 4
 #define EXIO_USB_SEL 5
-#define MERID_VER "1.1"
+#define MERID_VER "1.2"
 #define MERID_VER_URL "https://raw.githubusercontent.com/stefi01/weather-plane-quakes-alerts-7-inch-waveshare-esp32-s3-screen/main/ota/version.txt"
 #define MERID_BIN_URL "https://raw.githubusercontent.com/stefi01/weather-plane-quakes-alerts-7-inch-waveshare-esp32-s3-screen/main/ota/meridian.bin"
 #define DEG 0.01745329251994
@@ -244,8 +245,11 @@ bool otaNewer = false;
 
 volatile bool needDraw = true;
 volatile bool netPaint = false;
+volatile bool wxPaint = false;
 volatile bool netBusy = false;
 bool paintFresh = true;
+bool paintChrome = true;
+bool paintWash = false;
 volatile bool wifiBusy = false;
 int shownMin = -99;
 bool clockWas = false;
@@ -309,7 +313,36 @@ void rightText(const char *s, int right, int y, int sz) {
   gfx->print(s);
 }
 
+void fieldLeft(int x, int y, int sz, const char *s, int chars) {
+  char buf[56];
+  if (chars > 54) chars = 54;
+  if (chars < 1) chars = 1;
+  int n = 0;
+  if (s) while (s[n] && n < chars) { buf[n] = s[n]; n++; }
+  while (n < chars) buf[n++] = ' ';
+  buf[n] = 0;
+  gfx->setTextSize(sz);
+  gfx->setCursor(x, y);
+  gfx->print(buf);
+}
+
+void fieldRight(int right, int y, int sz, const char *s, int chars) {
+  char buf[56];
+  if (chars > 54) chars = 54;
+  if (chars < 1) chars = 1;
+  int n = 0;
+  if (s) while (s[n] && n < chars) { buf[n] = s[n]; n++; }
+  int pad = chars - n;
+  for (int i = 0; i < pad; i++) buf[i] = ' ';
+  if (n && s) memcpy(buf + pad, s, n);
+  buf[chars] = 0;
+  gfx->setTextSize(sz);
+  gfx->setCursor(right - chars * 6 * sz, y);
+  gfx->print(buf);
+}
+
 void chip(int x, int y, int w, int h, const char *t, bool on) {
+  if (!paintChrome) return;
   gfx->fillRoundRect(x, y, w, h, 8, on ? COL_HOT : COL_PANEL);
   gfx->drawRoundRect(x, y, w, h, 8, on ? COL_HOT : COL_LINE);
   gfx->setTextColor(on ? COL_ON : COL_INK, on ? COL_HOT : COL_PANEL);
@@ -746,6 +779,12 @@ void factoryReset() {
 
 bool quietPage() { return page == PG_WIFI || page == PG_PLACE; }
 
+bool pageShowsNet() {
+  return page == PG_NOW || page == PG_WEEK || page == PG_AIR || page == PG_QUAKE ||
+         page == PG_QFACT || page == PG_LAUNCH || page == PG_ISS || page == PG_SATS ||
+         page == PG_ABOUT || page == PG_PLACE;
+}
+
 void askNet(int job) {
   if (!job || !jobMux) return;
   xSemaphoreTake(jobMux, portMAX_DELAY);
@@ -753,6 +792,23 @@ void askNet(int job) {
   for (int i = 0; i < nJob; i++)
     if (jobs[i] == job) have = true;
   if (!have && nJob < 12) jobs[nJob++] = job;
+  xSemaphoreGive(jobMux);
+}
+
+void askNetFirst(int job) {
+  if (!job || !jobMux) return;
+  xSemaphoreTake(jobMux, portMAX_DELAY);
+  int at = -1;
+  for (int i = 0; i < nJob; i++)
+    if (jobs[i] == job) at = i;
+  if (at > 0) {
+    for (int k = at; k > 0; k--) jobs[k] = jobs[k - 1];
+    jobs[0] = job;
+  } else if (at < 0 && nJob < 12) {
+    for (int k = nJob; k > 0; k--) jobs[k] = jobs[k - 1];
+    jobs[0] = job;
+    nJob++;
+  }
   xSemaphoreGive(jobMux);
 }
 
@@ -802,10 +858,11 @@ int railIndex() {
 }
 
 void pageClear() {
-  if (paintFresh) gfx->fillScreen(COL_BG);
+  if (paintFresh || paintWash) gfx->fillScreen(COL_BG);
 }
 
 void drawRail() {
+  if (!paintChrome) return;
   int on = railIndex();
   for (int i = 0; i < 5; i++) {
     int y = i * 96;
@@ -819,6 +876,7 @@ void drawRail() {
 
 void drawBack(const char *title) {
   chip(X0, 8, 132, 36, "< BACK", false);
+  if (!paintChrome) return;
   gfx->setTextColor(COL_HOT, COL_BG);
   gfx->setTextSize(2);
   gfx->setCursor(X0 + 148, 16);
@@ -976,17 +1034,17 @@ void drawSpark(int x, int y, int w, int h) {
 }
 
 void drawStat(int x, int y, int w, int h, const char *title, const char *big, const char *sub) {
-  if (paintFresh) gfx->fillRoundRect(x, y, w, h, 12, COL_PANEL);
+  if (paintChrome) gfx->fillRoundRect(x, y, w, h, 12, COL_PANEL);
   gfx->setTextColor(COL_MUTE, COL_PANEL);
-  gfx->setTextSize(2);
-  gfx->setCursor(x + 10, y + 8);
-  gfx->print(title);
+  if (paintChrome) {
+    gfx->setTextSize(2);
+    gfx->setCursor(x + 10, y + 8);
+    gfx->print(title);
+  }
   gfx->setTextColor(COL_INK, COL_PANEL);
-  gfx->setCursor(x + 10, y + 30);
-  gfx->print(big);
+  fieldLeft(x + 10, y + 30, 2, big, 8);
   gfx->setTextColor(COL_SEA, COL_PANEL);
-  gfx->setCursor(x + 10, y + 52);
-  gfx->print(sub);
+  fieldLeft(x + 10, y + 52, 2, sub, 8);
 }
 
 void drawNow() {
@@ -998,56 +1056,50 @@ void drawNow() {
   strlcpy(name, placeSet ? placeName : "SET PLACE", sizeof(name));
   int nameSz = 2;
   if ((int)strlen(name) * 12 > 500) nameSz = 1;
-  gfx->setTextColor(COL_HOT, COL_BG);
-  gfx->setTextSize(nameSz);
-  gfx->setCursor(X0, nameSz == 2 ? 10 : 14);
-  gfx->print(name);
-  if (date[0]) {
-    gfx->setTextColor(COL_MUTE, COL_BG);
-    gfx->setTextSize(2);
-    gfx->setCursor(X0, 32);
-    gfx->print(date);
+  if (paintChrome) {
+    gfx->setTextColor(COL_HOT, COL_BG);
+    gfx->setTextSize(nameSz);
+    gfx->setCursor(X0, nameSz == 2 ? 10 : 14);
+    gfx->print(name);
+    if (date[0]) {
+      gfx->setTextColor(COL_MUTE, COL_BG);
+      gfx->setTextSize(2);
+      gfx->setCursor(X0, 32);
+      gfx->print(date);
+    }
   }
   gfx->setTextColor(COL_INK, COL_BG);
-  gfx->fillRect(630, 8, 162, 34, COL_BG);
-  rightText(clk, 788, 14, 3);
+  fieldRight(788, 14, 3, clk, 8);
 
-  if (paintFresh) gfx->fillRoundRect(X0, 64, 240, 220, 14, COL_PANEL);
-  else gfx->fillRect(X0 + 12, 100, 210, 150, COL_PANEL);
-  gfx->setTextColor(COL_MUTE, COL_PANEL);
-  gfx->setTextSize(2);
-  gfx->setCursor(X0 + 16, 76);
-  gfx->print("NOW");
+  if (paintChrome) gfx->fillRoundRect(X0, 64, 240, 220, 14, COL_PANEL);
+  if (paintChrome) {
+    gfx->setTextColor(COL_MUTE, COL_PANEL);
+    gfx->setTextSize(2);
+    gfx->setCursor(X0 + 16, 76);
+    gfx->print("NOW");
+  }
   char big[8];
   if (wxOk && wxTemp != MISS) snprintf(big, sizeof(big), "%d", showDeg(wxTemp));
   else strlcpy(big, "--", sizeof(big));
   int sz = strlen(big) >= 3 ? 6 : 7;
   gfx->setTextColor(COL_INK, COL_PANEL);
-  gfx->setTextSize(sz);
-  gfx->setCursor(X0 + 16, 108);
-  gfx->print(big);
+  fieldLeft(X0 + 16, 108, sz, big, 3);
   gfx->setTextColor(COL_HOT, COL_PANEL);
   gfx->setTextSize(3);
   gfx->setCursor(X0 + 20 + (int)strlen(big) * 6 * sz, 120);
   gfx->print(useC ? "C" : "F");
   gfx->setTextColor(COL_INK, COL_PANEL);
-  gfx->setTextSize(2);
-  gfx->setCursor(X0 + 16, 176);
-  gfx->print(wxOk ? wxWord(wxCode) : (placeSet ? "waiting" : "city or ZIP"));
-  if (wxOk && wxFeel != MISS) {
-    char fl[24];
-    snprintf(fl, sizeof(fl), "feels %d", showDeg(wxFeel));
-    gfx->setTextColor(COL_MUTE, COL_PANEL);
-    gfx->setCursor(X0 + 16, 202);
-    gfx->print(fl);
-  }
-  if (wxUv >= 0) {
-    char uv[16];
-    snprintf(uv, sizeof(uv), "UV %d", wxUv);
-    gfx->setTextColor(COL_HOT, COL_PANEL);
-    gfx->setCursor(X0 + 16, 228);
-    gfx->print(uv);
-  }
+  fieldLeft(X0 + 16, 176, 2, wxOk ? wxWord(wxCode) : (placeSet ? "waiting" : "city or ZIP"), 16);
+  char fl[24];
+  if (wxOk && wxFeel != MISS) snprintf(fl, sizeof(fl), "feels %d", showDeg(wxFeel));
+  else fl[0] = 0;
+  gfx->setTextColor(COL_MUTE, COL_PANEL);
+  fieldLeft(X0 + 16, 202, 2, fl, 16);
+  char uv[16];
+  if (wxUv >= 0) snprintf(uv, sizeof(uv), "UV %d", wxUv);
+  else uv[0] = 0;
+  gfx->setTextColor(COL_HOT, COL_PANEL);
+  fieldLeft(X0 + 16, 228, 2, uv, 8);
   if (!wifiOk) chip(X0 + 16, 248, 200, 28, "WI-FI", true);
   else if (!placeSet) chip(X0 + 16, 248, 200, 28, "CITY OR ZIP", true);
 
@@ -1077,7 +1129,7 @@ void drawNow() {
   drawStat(508, 208, 136, 76, "HUMID", b2, s2);
   drawStat(652, 208, 136, 76, "RAIN", b3, s3);
 
-  if (paintFresh) gfx->fillRoundRect(X0, 296, 676, 112, 12, COL_PANEL);
+  if (paintChrome) gfx->fillRoundRect(X0, 296, 676, 112, 12, COL_PANEL);
   int shown = nDay < 6 ? nDay : 6;
   for (int i = 0; i < 6; i++) {
     int cx = X0 + 56 + i * 110;
@@ -1086,16 +1138,23 @@ void drawNow() {
       gfx->setTextColor(COL_MUTE, COL_PANEL);
       int wd = dayWday[i];
       if (wd < 0 || wd > 6) wd = 0;
-      centre(WDAY[wd], cx, 306, 2);
-      gfx->fillRect(cx - 24, 312, 48, 46, COL_PANEL);
-      drawWxIcon(cx, 328, dayCode[i]);
+      if (paintChrome) {
+        gfx->fillRect(cx - 24, 312, 48, 46, COL_PANEL);
+        centre(WDAY[wd], cx, 306, 2);
+        drawWxIcon(cx, 328, dayCode[i]);
+      }
+      char pop[8];
+      if (dayPop[i] >= 0) snprintf(pop, sizeof(pop), "%d%%", dayPop[i]);
+      else strlcpy(pop, "--", sizeof(pop));
+      gfx->setTextColor(COL_SEA, COL_PANEL);
+      fieldLeft(cx + 22, 306, 1, pop, 4);
       char hl[8];
       gfx->setTextColor(COL_CORAL, COL_PANEL);
       snprintf(hl, sizeof(hl), "%d", showDeg(dayHi[i]));
-      centre(hl, cx, 364, 2);
+      fieldLeft(cx - 18, 364, 2, hl, 3);
       gfx->setTextColor(COL_SEA, COL_PANEL);
       snprintf(hl, sizeof(hl), "%d", showDeg(dayLo[i]));
-      centre(hl, cx, 384, 2);
+      fieldLeft(cx - 18, 384, 2, hl, 3);
     }
   }
   if (!shown) {
@@ -1134,7 +1193,7 @@ void drawNow() {
   bool showingPin = pinAlerts && pinOn && pinText[0];
   bool showQuake = (showingPin && !strncmp(pinText, "quake", 5)) || (!pinAlerts && alarmOn && !strncmp(alarm, "quake", 5));
   if (!showQuake) quakePin = -1;
-  gfx->fillRoundRect(X0, 418, 676, 52, 12, COL_PANEL);
+  if (paintChrome) gfx->fillRoundRect(X0, 418, 676, 52, 12, COL_PANEL);
   gfx->setTextSize(2);
   char line[56];
   if (!placeSet) {
@@ -1156,31 +1215,30 @@ void drawNow() {
     gfx->setTextColor(COL_SEA, COL_PANEL);
     strlcpy(line, "ALL CLEAR", sizeof(line));
   }
-  int cap = showingPin ? 28 : 48;
+  int cap = showingPin ? 28 : 32;
   if ((int)strlen(line) > cap) line[cap] = 0;
-  gfx->setCursor(X0 + 16, showTide || showingPin ? 424 : 434);
-  gfx->print(line);
+  fieldLeft(X0 + 16, showTide || showingPin ? 424 : 434, 2, line, cap);
   if (showingPin) chip(X0 + 520, 424, 140, 36, "CLEAR", true);
   if (showTide) {
-    gfx->setTextSize(1);
     gfx->setTextColor(COL_SEA, COL_PANEL);
-    gfx->setCursor(X0 + 16, 448);
     if (tideHigh[0] || tideLow[0]) {
       char row[56];
       snprintf(row, sizeof(row), "%s    %s", tideHigh, tideLow);
-      gfx->print(row);
-    } else gfx->print(tideDone && !tideKnown ? "no coast tide" : "tide waiting");
+      fieldLeft(X0 + 16, 448, 1, row, 40);
+    } else fieldLeft(X0 + 16, 448, 1, tideDone && !tideKnown ? "no coast tide" : "tide waiting", 40);
   }
 }
 
 void drawWeek() {
   pageClear();
   drawRail();
-  gfx->setTextColor(COL_HOT, COL_BG);
-  gfx->setTextSize(2);
-  gfx->setCursor(X0, 14);
-  gfx->print("7 DAYS");
-  if (placeName[0]) {
+  if (paintChrome) {
+    gfx->setTextColor(COL_HOT, COL_BG);
+    gfx->setTextSize(2);
+    gfx->setCursor(X0, 14);
+    gfx->print("7 DAYS");
+  }
+  if (paintChrome && placeName[0]) {
     int nameSz = ((int)strlen(placeName) * 12 > 540) ? 1 : 2;
     gfx->setTextColor(COL_MUTE, COL_BG);
     gfx->setTextSize(nameSz);
@@ -1189,31 +1247,32 @@ void drawWeek() {
   }
   for (int i = 0; i < 7; i++) {
     int y = 48 + i * 60;
-    if (paintFresh) gfx->fillRoundRect(X0, y, 676, 54, 10, COL_PANEL);
+    if (paintChrome) gfx->fillRoundRect(X0, y, 676, 54, 10, COL_PANEL);
     gfx->setTextSize(2);
     if (i < nDay) {
       char left[16], hi[12], lo[12], pop[12], rain[16];
       int wd = dayWday[i];
       if (wd < 0 || wd > 6) wd = 0;
       snprintf(left, sizeof(left), "%s", WDAY[wd]);
-      gfx->setTextColor(COL_HOT, COL_PANEL);
-      gfx->setCursor(X0 + 12, y + 8);
-      gfx->print(left);
+      if (paintChrome) {
+        gfx->setTextColor(COL_HOT, COL_PANEL);
+        gfx->setCursor(X0 + 12, y + 8);
+        gfx->print(left);
+        gfx->fillRect(X0 + 220, y + 6, 70, 42, COL_PANEL);
+        drawWxIcon(X0 + 250, y + 24, dayCode[i]);
+      }
       gfx->setTextColor(COL_INK, COL_PANEL);
-      gfx->setCursor(X0 + 12, y + 30);
-      gfx->print(wxWord(dayCode[i]));
-      gfx->fillRect(X0 + 220, y + 6, 70, 42, COL_PANEL);
-      drawWxIcon(X0 + 250, y + 24, dayCode[i]);
+      fieldLeft(X0 + 12, y + 30, 2, wxWord(dayCode[i]), 16);
       snprintf(hi, sizeof(hi), "%d", showDeg(dayHi[i]));
       snprintf(lo, sizeof(lo), "%d", showDeg(dayLo[i]));
       gfx->setTextColor(COL_CORAL, COL_PANEL);
-      centre(hi, X0 + 360, y + 18, 2);
+      fieldLeft(X0 + 340, y + 18, 2, hi, 4);
       gfx->setTextColor(COL_SEA, COL_PANEL);
-      centre(lo, X0 + 430, y + 18, 2);
+      fieldLeft(X0 + 410, y + 18, 2, lo, 4);
       if (dayPop[i] >= 0) snprintf(pop, sizeof(pop), "%d%%", dayPop[i]);
       else strlcpy(pop, "--", sizeof(pop));
       gfx->setTextColor(COL_INK, COL_PANEL);
-      centre(pop, X0 + 520, y + 18, 2);
+      fieldLeft(X0 + 490, y + 18, 2, pop, 5);
       if (!useC) snprintf(rain, sizeof(rain), "%.2f in", dayRain[i]);
       else snprintf(rain, sizeof(rain), "%.1f mm", dayRain[i] * 25.4f);
       gfx->setTextColor(COL_MUTE, COL_PANEL);
@@ -1229,10 +1288,12 @@ void drawWeek() {
 void drawAir() {
   pageClear();
   drawRail();
-  gfx->setTextColor(COL_HOT, COL_BG);
-  gfx->setTextSize(2);
-  gfx->setCursor(X0, 14);
-  gfx->print("PLANES");
+  if (paintChrome) {
+    gfx->setTextColor(COL_HOT, COL_BG);
+    gfx->setTextSize(2);
+    gfx->setCursor(X0, 14);
+    gfx->print("PLANES");
+  }
   const int ranges[] = {20, 40, 80};
   for (int i = 0; i < 3; i++) {
     char lab[8];
@@ -1242,26 +1303,24 @@ void drawAir() {
   int shown = nPlane < 8 ? nPlane : 8;
   for (int i = 0; i < shown; i++) {
     int y = 56 + i * 46;
-    gfx->fillRoundRect(X0, y, 360, 42, 8, COL_PANEL);
-    if (i == planePick) gfx->drawRoundRect(X0, y, 360, 42, 8, COL_CORAL);
-    gfx->setTextSize(2);
+    if (paintChrome) {
+      gfx->fillRoundRect(X0, y, 360, 42, 8, COL_PANEL);
+      if (i == planePick) gfx->drawRoundRect(X0, y, 360, 42, 8, COL_CORAL);
+    }
     gfx->setTextColor(COL_INK, COL_PANEL);
-    gfx->setCursor(X0 + 10, y + 4);
-    gfx->print(planes[i].call[0] ? planes[i].call : planes[i].hex);
+    fieldLeft(X0 + 10, y + 4, 2, planes[i].call[0] ? planes[i].call : planes[i].hex, 12);
     char sub[32], alt[16];
     if (planes[i].gnd) strlcpy(alt, "GND", sizeof(alt));
     else if (planes[i].alt > 0) snprintf(alt, sizeof(alt), "%d ft", planes[i].alt);
     else strlcpy(alt, "--", sizeof(alt));
     snprintf(sub, sizeof(sub), "%s   %d kt", alt, planes[i].gs);
     gfx->setTextColor(COL_MUTE, COL_PANEL);
-    gfx->setCursor(X0 + 10, y + 22);
-    gfx->print(sub);
-    if (planes[i].hasPos) {
-      char d[12];
-      snprintf(d, sizeof(d), "%.0f nm", planes[i].dist);
-      gfx->setTextColor(COL_SEA, COL_PANEL);
-      rightText(d, X0 + 348, y + 12, 2);
-    }
+    fieldLeft(X0 + 10, y + 22, 2, sub, 16);
+    char d[12];
+    if (planes[i].hasPos) snprintf(d, sizeof(d), "%.0f nm", planes[i].dist);
+    else d[0] = 0;
+    gfx->setTextColor(COL_SEA, COL_PANEL);
+    fieldRight(X0 + 348, y + 12, 2, d, 8);
   }
   if (!shown) {
     gfx->setTextColor(COL_MUTE, COL_BG);
@@ -1269,18 +1328,28 @@ void drawAir() {
     gfx->print(!placeSet ? "set a place" : (!planesOk ? "waiting" : "quiet sky"));
   }
   int cx = 640, cy = 270, R = 150;
-  gfx->fillCircle(cx, cy, R, COL_PANEL);
+  static int blipX[24], blipY[24], blipR[24];
+  static int blipN = 0;
+  if (paintChrome) {
+    gfx->fillCircle(cx, cy, R, COL_PANEL);
+    blipN = 0;
+  } else {
+    for (int i = 0; i < blipN; i++) gfx->fillCircle(blipX[i], blipY[i], blipR[i] + 1, COL_PANEL);
+  }
   gfx->drawCircle(cx, cy, R, COL_LINE);
   gfx->drawCircle(cx, cy, R * 2 / 3, COL_LINE);
   gfx->drawCircle(cx, cy, R / 3, COL_LINE);
   gfx->drawLine(cx - R, cy, cx + R, cy, COL_LINE);
   gfx->drawLine(cx, cy - R, cx, cy + R, COL_LINE);
-  gfx->setTextColor(COL_HOT, COL_PANEL);
-  centre("N", cx, cy - R + 8, 2);
-  centre("S", cx, cy + R - 22, 2);
-  centre("E", cx + R - 18, cy - 8, 2);
-  centre("W", cx - R + 8, cy - 8, 2);
+  if (paintChrome) {
+    gfx->setTextColor(COL_HOT, COL_PANEL);
+    centre("N", cx, cy - R + 8, 2);
+    centre("S", cx, cy + R - 22, 2);
+    centre("E", cx + R - 18, cy - 8, 2);
+    centre("W", cx - R + 8, cy - 8, 2);
+  }
   gfx->fillCircle(cx, cy, 4, COL_CORAL);
+  blipN = 0;
   for (int i = 0; i < nPlane; i++) {
     if (!planes[i].hasPos || rangeNm <= 0) continue;
     float frac = planes[i].dist / (float)rangeNm;
@@ -1288,9 +1357,16 @@ void drawAir() {
     float brg = bearing(placeLat, placeLon, planes[i].lat, planes[i].lon);
     int px = cx + (int)(sinf(brg) * frac * (R - 14));
     int py = cy - (int)(cosf(brg) * frac * (R - 14));
-    gfx->fillCircle(px, py, i == planePick ? 8 : 5, i == planePick ? COL_CORAL : COL_HOT);
+    int rad = i == planePick ? 8 : 5;
+    gfx->fillCircle(px, py, rad, i == planePick ? COL_CORAL : COL_HOT);
     float hd = planes[i].track * DEG;
     gfx->drawLine(px, py, px + (int)(sinf(hd) * 14), py - (int)(cosf(hd) * 14), COL_SEA);
+    if (blipN < 24) {
+      blipX[blipN] = px;
+      blipY[blipN] = py;
+      blipR[blipN] = rad;
+      blipN++;
+    }
   }
   gfx->setTextColor(COL_MUTE, COL_BG);
   gfx->setTextSize(1);
@@ -1304,10 +1380,14 @@ void drawAir() {
              planes[planePick].kind[0] ? planes[planePick].kind : "--",
              planes[planePick].call[0] ? planes[planePick].call : (planes[planePick].hex[0] ? planes[planePick].hex : "--"),
              planes[planePick].gs, alt);
-    gfx->print(fact);
-  } else gfx->print("tap a plane");
-  gfx->setCursor(X0, 462);
-  gfx->print("not for navigation    range in nautical miles    height in feet    speed in knots");
+    fieldLeft(X0, 436, 1, fact, 70);
+  } else fieldLeft(X0, 436, 1, "tap a plane", 70);
+  if (paintChrome) {
+    gfx->setTextColor(COL_MUTE, COL_BG);
+    gfx->setTextSize(1);
+    gfx->setCursor(X0, 462);
+    gfx->print("not for navigation    range in nautical miles    height in feet    speed in knots");
+  }
 }
 
 void skyProject(int cx, int cy, int R, double ra, double dec, time_t now, int *px, int *py, int *el) {
@@ -1503,6 +1583,7 @@ bool issLook(int *az, int *el) {
 }
 
 void skyTile(int x, int y, const char *title, const char *hint) {
+  if (!paintChrome) return;
   gfx->fillRoundRect(x, y, 336, 96, 12, COL_PANEL);
   gfx->drawRoundRect(x, y, 336, 96, 12, COL_LINE);
   gfx->setTextColor(COL_HOT, COL_PANEL);
@@ -1530,6 +1611,7 @@ void drawStars() {
   pageClear();
   drawRail();
   drawBack("STAR MAP");
+  if (!paintChrome) return;
   int cx = 300, cy = 268, R = 168;
   uint16_t well = dayMode ? RGB565(186, 206, 214) : RGB565(12, 16, 36);
   gfx->fillCircle(cx, cy, R, well);
@@ -1749,8 +1831,8 @@ void drawTonight() {
     return;
   }
   int y0 = 56;
-  if (showLaunch) {
-    gfx->fillRoundRect(X0, 56, 676, 40, 8, COL_PANEL);
+    if (showLaunch) {
+    if (paintChrome) gfx->fillRoundRect(X0, 56, 676, 40, 8, COL_PANEL);
     gfx->setTextColor(COL_HOT, COL_PANEL);
     gfx->setTextSize(2);
     gfx->setCursor(X0 + 12, 68);
@@ -1763,15 +1845,13 @@ void drawTonight() {
   int rows = nUp < room ? nUp : room;
   for (int i = 0; i < rows; i++) {
     int y = y0 + i * 44;
-    gfx->fillRoundRect(X0, y, 676, 40, 8, COL_PANEL);
+    if (paintChrome) gfx->fillRoundRect(X0, y, 676, 40, 8, COL_PANEL);
     gfx->setTextColor(COL_HOT, COL_PANEL);
-    gfx->setTextSize(2);
-    gfx->setCursor(X0 + 12, y + 12);
-    gfx->print(upName[i]);
+    fieldLeft(X0 + 12, y + 12, 2, upName[i], 16);
     char row[48];
     snprintf(row, sizeof(row), "up %d    %d degrees %s", upEl[i], upAz[i], lookWord(upAz[i]));
     gfx->setTextColor(COL_INK, COL_PANEL);
-    rightText(row, X0 + 660, y + 12, 2);
+    fieldRight(X0 + 660, y + 12, 2, row, 28);
   }
 }
 
@@ -1800,16 +1880,18 @@ void drawPlanets() {
     int az, el;
     altAz(ra[i], dec[i], now, &az, &el);
     int y = 52 + i * 58;
-    gfx->fillRoundRect(X0, y, 676, 52, 8, COL_PANEL);
+    if (paintChrome) gfx->fillRoundRect(X0, y, 676, 52, 8, COL_PANEL);
     gfx->setTextColor(el > 0 ? COL_HOT : COL_MUTE, COL_PANEL);
-    gfx->setTextSize(2);
-    gfx->setCursor(X0 + 14, y + 16);
-    gfx->print(name[i]);
+    if (paintChrome) {
+      gfx->setTextSize(2);
+      gfx->setCursor(X0 + 14, y + 16);
+      gfx->print(name[i]);
+    }
     char row[48];
     if (el > 0) snprintf(row, sizeof(row), "up %d    %d degrees %s", el, az, lookWord(az));
     else snprintf(row, sizeof(row), "below horizon");
     gfx->setTextColor(el > 0 ? COL_INK : COL_MUTE, COL_PANEL);
-    rightText(row, X0 + 660, y + 16, 2);
+    fieldRight(X0 + 660, y + 16, 2, row, 28);
   }
 }
 
@@ -1856,40 +1938,38 @@ void drawMoonPage() {
     phase = (float)(dang / (2 * M_PI));
     altAz(mra, mdec, now, &az, &el);
   }
-  drawMoonPhase(300, 270, 110, phase);
-  gfx->setTextColor(COL_HOT, COL_BG);
-  gfx->setTextSize(3);
-  gfx->setCursor(480, 160);
-  gfx->print(have ? "moon phase" : "--");
+  if (paintChrome) drawMoonPhase(300, 270, 110, phase);
+  if (paintChrome) {
+    gfx->setTextColor(COL_HOT, COL_BG);
+    gfx->setTextSize(3);
+    gfx->setCursor(480, 160);
+    gfx->print(have ? "moon phase" : "--");
+  }
   int pct = (int)lroundf((1.0f - cosf(phase * 2.0f * (float)M_PI)) * 50.0f);
   if (pct < 0) pct = 0;
   if (pct > 100) pct = 100;
   char row[48];
   snprintf(row, sizeof(row), "%d%% lit", pct);
   gfx->setTextColor(COL_INK, COL_BG);
-  gfx->setTextSize(2);
-  gfx->setCursor(480, 210);
-  gfx->print(have ? row : "");
-  gfx->setCursor(480, 246);
-  if (!have) gfx->print(!placeSet ? "set a place" : "waiting for the clock");
+  fieldLeft(480, 210, 2, have ? row : "", 12);
+  if (!have) fieldLeft(480, 246, 2, !placeSet ? "set a place" : "waiting for the clock", 22);
   else if (el > 0) {
     snprintf(row, sizeof(row), "up %d    %d degrees %s", el, az, lookWord(az));
-    gfx->print(row);
-  } else gfx->print("below horizon");
+    fieldLeft(480, 246, 2, row, 28);
+  } else fieldLeft(480, 246, 2, "below horizon", 28);
   if (have) {
     char rise[28], setb[28];
     moonTimes(now, rise, sizeof(rise), setb, sizeof(setb));
     gfx->setTextColor(COL_INK, COL_BG);
-    gfx->setTextSize(2);
-    gfx->setCursor(480, 286);
-    gfx->print(rise[0] ? rise : "rises --");
-    gfx->setCursor(480, 318);
-    gfx->print(setb[0] ? setb : "sets --");
+    fieldLeft(480, 286, 2, rise[0] ? rise : "rises --", 18);
+    fieldLeft(480, 318, 2, setb[0] ? setb : "sets --", 18);
   }
-  gfx->setTextColor(COL_MUTE, COL_BG);
-  gfx->setTextSize(1);
-  gfx->setCursor(X0, 458);
-  gfx->print("the bright part is the lit side");
+  if (paintChrome) {
+    gfx->setTextColor(COL_MUTE, COL_BG);
+    gfx->setTextSize(1);
+    gfx->setCursor(X0, 458);
+    gfx->print("the bright part is the lit side");
+  }
 }
 
 void drawRocks() {
@@ -1907,21 +1987,22 @@ void drawRocks() {
   if (n > 6) n = 6;
   for (int i = 0; i < n; i++) {
     int y = 52 + i * 68;
-    gfx->fillRoundRect(X0, y, 676, 62, 8, COL_PANEL);
-    gfx->setTextColor(COL_HOT, COL_PANEL);
-    gfx->setTextSize(2);
-    gfx->setCursor(X0 + 12, y + 8);
-    gfx->print(ROCKS[i].name);
-    gfx->setTextColor(COL_MUTE, COL_PANEL);
-    gfx->print("  ");
-    gfx->print(ROCKS[i].kind);
-    char note[42];
-    strlcpy(note, ROCKS[i].note, sizeof(note));
-    gfx->setTextSize(1);
-    gfx->setTextColor(COL_INK, COL_PANEL);
-    gfx->setCursor(X0 + 12, y + 36);
-    gfx->print(note);
-    gfx->setTextSize(2);
+    if (paintChrome) {
+      gfx->fillRoundRect(X0, y, 676, 62, 8, COL_PANEL);
+      gfx->setTextColor(COL_HOT, COL_PANEL);
+      gfx->setTextSize(2);
+      gfx->setCursor(X0 + 12, y + 8);
+      gfx->print(ROCKS[i].name);
+      gfx->setTextColor(COL_MUTE, COL_PANEL);
+      gfx->print("  ");
+      gfx->print(ROCKS[i].kind);
+      char note[42];
+      strlcpy(note, ROCKS[i].note, sizeof(note));
+      gfx->setTextSize(1);
+      gfx->setTextColor(COL_INK, COL_PANEL);
+      gfx->setCursor(X0 + 12, y + 36);
+      gfx->print(note);
+    }
     if (!have) {
       gfx->setTextColor(COL_MUTE, COL_PANEL);
       rightText(!placeSet ? "set a place" : "waiting", X0 + 660, y + 18, 2);
@@ -1934,10 +2015,14 @@ void drawRocks() {
       if (el > 0) snprintf(row, sizeof(row), "up %d degrees", el);
       else snprintf(row, sizeof(row), "below horizon");
       gfx->setTextColor(el > 0 ? COL_SEA : COL_MUTE, COL_PANEL);
-      rightText(row, X0 + 660, y + 18, 2);
+      fieldRight(X0 + 660, y + 18, 2, row, 16);
     }
   }
 }
+
+bool craftPosAt(int which, time_t t, float *lat, float *lon, float *altKm);
+int craftMph(int which, float altKm);
+bool craftLookAt(int which, time_t t, int *az, int *el);
 
 void drawSats() {
   pageClear();
@@ -1947,15 +2032,17 @@ void drawSats() {
   if (n > 3) n = 3;
   for (int i = 0; i < n; i++) {
     int y = 56 + i * 128;
-    gfx->fillRoundRect(X0, y, 676, 118, 12, COL_PANEL);
-    gfx->setTextColor(COL_HOT, COL_PANEL);
-    gfx->setTextSize(2);
-    gfx->setCursor(X0 + 16, y + 16);
-    gfx->print(SATS[i].name);
-    char id[16];
-    snprintf(id, sizeof(id), "%d", SATS[i].cat);
-    gfx->setTextColor(COL_MUTE, COL_PANEL);
-    rightText(id, X0 + 656, y + 10, 2);
+    if (paintChrome) {
+      gfx->fillRoundRect(X0, y, 676, 118, 12, COL_PANEL);
+      gfx->setTextColor(COL_HOT, COL_PANEL);
+      gfx->setTextSize(2);
+      gfx->setCursor(X0 + 16, y + 16);
+      gfx->print(SATS[i].name);
+      char id[16];
+      snprintf(id, sizeof(id), "%d", SATS[i].cat);
+      gfx->setTextColor(COL_MUTE, COL_PANEL);
+      rightText(id, X0 + 656, y + 10, 2);
+    }
     static const char *satSize[] = {"about 357 feet long", "about 180 feet long", "about 43 feet long"};
     float al = -1;
     int mph = 0;
@@ -1970,29 +2057,26 @@ void drawSats() {
     if (al > 0) snprintf(row, sizeof(row), "height %.0f km    %d mph", al, mph);
     else strlcpy(row, "height --    speed --", sizeof(row));
     gfx->setTextColor(COL_INK, COL_PANEL);
-    gfx->setCursor(X0 + 16, y + 36);
-    gfx->print(row);
+    fieldLeft(X0 + 16, y + 36, 2, row, 32);
     int crew = i == 0 ? issCrewN : (i == 1 ? tgCrewN : 0);
     if (crew < 0) snprintf(row, sizeof(row), "size %s    crew --", satSize[i]);
     else snprintf(row, sizeof(row), "size %s    crew %d", satSize[i], crew);
-    gfx->setCursor(X0 + 16, y + 60);
-    gfx->print(row);
+    fieldLeft(X0 + 16, y + 60, 2, row, 36);
     gfx->setTextColor(COL_SEA, COL_PANEL);
-    gfx->setCursor(X0 + 16, y + 86);
     if (i == 0) {
       int az, el;
       if (issLook(&az, &el)) {
         if (el > 0) snprintf(row, sizeof(row), "live    %d degrees %s    up %d", az, lookWord(az), el);
         else snprintf(row, sizeof(row), "live    below horizon");
-        gfx->print(row);
-      } else gfx->print(placeSet ? "waiting for a live fix" : "set a place");
+        fieldLeft(X0 + 16, y + 86, 2, row, 36);
+      } else fieldLeft(X0 + 16, y + 86, 2, placeSet ? "waiting for a live fix" : "set a place", 36);
     } else {
       int az, el;
       if (placeSet && haveT && craftLookAt(i, nowt, &az, &el)) {
         if (el > 0) snprintf(row, sizeof(row), "live    %d degrees %s    up %d", az, lookWord(az), el);
         else snprintf(row, sizeof(row), "live    below horizon");
-        gfx->print(row);
-      } else gfx->print(placeSet ? "saved orbit" : "set a place");
+        fieldLeft(X0 + 16, y + 86, 2, row, 36);
+      } else fieldLeft(X0 + 16, y + 86, 2, placeSet ? "saved orbit" : "set a place", 36);
     }
   }
 }
@@ -2027,6 +2111,7 @@ void tagMap(int x, int y, const char *word, uint16_t col) {
 void drawIss() {
   pageClear();
   chip(12, 8, 132, 36, "< BACK", false);
+  if (paintChrome) {
   gfx->setTextColor(COL_HOT, COL_BG);
   gfx->setTextSize(2);
   gfx->setCursor(160, 16);
@@ -2097,46 +2182,42 @@ void drawIss() {
   }
   if (issVisNow) chip(16, 56, 150, 32, "ISS UP", true);
   if (tgVisNow) chip(180, 56, 210, 32, "TIANGONG UP", true);
-  gfx->setTextSize(2);
-  gfx->setTextColor(COL_INK, COL_BG);
-  gfx->setCursor(16, 214);
+  }
+  char row[72];
   if (issOk) {
-    char row[72];
     int az, el;
     if (issLook(&az, &el) && el > 0) snprintf(row, sizeof(row), "ISS  %.1f %.1f   %.0f km   %d degrees %s  up %d", issLat, issLon, issAlt, az, lookWord(az), el);
     else if (issOk) snprintf(row, sizeof(row), "ISS  %.1f %.1f   %.0f km   below horizon", issLat, issLon, issAlt);
     else strlcpy(row, "waiting", sizeof(row));
-    gfx->print(row);
-  } else gfx->print(placeSet ? "waiting for a live fix" : "set a place");
-  gfx->setTextColor(COL_HOT, COL_BG);
-  gfx->setCursor(16, 244);
-  gfx->print("VISIBLE FROM HERE");
+  } else strlcpy(row, placeSet ? "waiting for a live fix" : "set a place", sizeof(row));
   gfx->setTextColor(COL_INK, COL_BG);
-  if (!nIssPass) {
-    gfx->setCursor(16, 272);
-    gfx->print(placeSet ? "checking passes" : "set a place");
-  } else {
-    for (int i = 0; i < nIssPass && i < 4; i++) {
-      gfx->setCursor(16, 272 + i * 28);
-      gfx->print(issPassLine[i]);
-    }
+  fieldLeft(16, 214, 2, row, 52);
+  if (paintChrome) {
+    gfx->setTextColor(COL_HOT, COL_BG);
+    gfx->setTextSize(2);
+    gfx->setCursor(16, 244);
+    gfx->print("VISIBLE FROM HERE");
+    gfx->setCursor(16, 400);
+    gfx->print("Kp");
   }
-  gfx->setTextColor(COL_HOT, COL_BG);
-  gfx->setCursor(16, 400);
-  gfx->print("Kp");
   gfx->setTextColor(COL_INK, COL_BG);
-  gfx->setCursor(70, 400);
-  if (kpOk && kp >= 0) {
-    char row[28];
-    snprintf(row, sizeof(row), "%.1f  %s", kp, kpWord(kp));
-    gfx->print(row);
-  } else gfx->print("--");
-  gfx->setTextColor(COL_MUTE, COL_BG);
-  gfx->setTextSize(1);
-  gfx->setCursor(16, 440);
-  gfx->print("red line is ISS    blue line is Tiangong    gold dot is the sun    white dot is you");
-  gfx->setCursor(16, 458);
-  gfx->print("each pass names the station you can see from this place");
+  if (!nIssPass) fieldLeft(16, 272, 2, placeSet ? "checking passes" : "set a place", 24);
+  else {
+    for (int i = 0; i < 4; i++) fieldLeft(16, 272 + i * 28, 2, i < nIssPass ? issPassLine[i] : "", 36);
+  }
+  char kpRow[28];
+  if (kpOk && kp >= 0) snprintf(kpRow, sizeof(kpRow), "%.1f  %s", kp, kpWord(kp));
+  else strlcpy(kpRow, "--", sizeof(kpRow));
+  gfx->setTextColor(COL_INK, COL_BG);
+  fieldLeft(70, 400, 2, kpRow, 16);
+  if (paintChrome) {
+    gfx->setTextColor(COL_MUTE, COL_BG);
+    gfx->setTextSize(1);
+    gfx->setCursor(16, 440);
+    gfx->print("red line is ISS    blue line is Tiangong    gold dot is the sun    white dot is you");
+    gfx->setCursor(16, 458);
+    gfx->print("each pass names the station you can see from this place");
+  }
 }
 
 void drawMeteors() {
@@ -2148,6 +2229,7 @@ void drawMeteors() {
   static const char *note[] = {"a short sharp peak", "modest, sometimes a burst", "bits of Halley", "the summer peak", "bits of Halley", "can storm some years", "the strong winter one", "a quiet close to the year"};
   for (int i = 0; i < 8; i++) {
     int y = 52 + i * 52;
+    if (!paintChrome) continue;
     gfx->fillRoundRect(X0, y, 676, 48, 8, COL_PANEL);
     gfx->setTextColor(COL_HOT, COL_PANEL);
     gfx->setTextSize(2);
@@ -2172,21 +2254,30 @@ void mapXY(int x, int y, int w, int h, float lat, float lon, int *ox, int *oy) {
 
 void drawQuake() {
   pageClear();
-  bool photo = quakeUsa ? showJpg(0, 52, USA_MAP_JPG, USA_MAP_JPG_LEN) : showJpg(0, 52, WORLD_MAP_JPG, WORLD_MAP_JPG_LEN);
+  static int mapWas = -1;
+  int mapNow = quakeUsa ? 1 : 0;
+  bool newMap = mapWas != mapNow;
+  if (newMap && !paintFresh) gfx->fillRect(0, 52, PW, 388, COL_BG);
+  mapWas = mapNow;
+  bool drawMap = paintChrome || newMap;
+  bool photo = quakePhoto;
+  if (drawMap) photo = quakeUsa ? showJpg(0, 52, USA_MAP_JPG, USA_MAP_JPG_LEN) : showJpg(0, 52, WORLD_MAP_JPG, WORLD_MAP_JPG_LEN);
   quakePhoto = photo;
   if (photo) {
     chip(X0, 8, 132, 36, "< BACK", false);
-    gfx->setTextColor(COL_HOT, COL_BG);
-    gfx->setTextSize(2);
-    gfx->setCursor(X0 + 148, 16);
-    gfx->print("QUAKES");
+    if (paintChrome) {
+      gfx->setTextColor(COL_HOT, COL_BG);
+      gfx->setTextSize(2);
+      gfx->setCursor(X0 + 148, 16);
+      gfx->print("QUAKES");
+    }
   } else {
     drawRail();
     drawBack("QUAKES");
   }
   chip(500, 8, 120, 36, "WORLD", !quakeUsa);
   chip(640, 8, 140, 36, "USA", quakeUsa);
-  if (!photo) {
+  if (drawMap && !photo) {
     int x = X0, y = 54, w = 676, h = 188;
     gfx->fillRoundRect(x, y, w, h, 12, COL_PANEL);
     for (int lon = -120; lon <= 120; lon += 60) {
@@ -2229,7 +2320,7 @@ void drawQuake() {
       if (r > 10) r = 10;
       gfx->fillCircle(px, py, r, quakes[i].mag >= 5 ? COL_CORAL : COL_HOT);
     }
-  } else if (quakeUsa) {
+  } else if (drawMap && quakeUsa) {
     if (placeSet) {
       int px, py;
       if (usaDot(placeLat, placeLon, &px, &py)) gfx->fillCircle(px, py, 5, COL_SEA);
@@ -2250,7 +2341,7 @@ void drawQuake() {
     gfx->print("ALASKA");
     gfx->setCursor(24, 244);
     gfx->print("HAWAII");
-  } else {
+  } else if (drawMap) {
     if (placeSet) {
       int px, py;
       if (worldDot(placeLat, placeLon, 52, 200, &px, &py)) gfx->fillCircle(px, py, 5, COL_SEA);
@@ -2273,21 +2364,18 @@ void drawQuake() {
     int yy = y0 + shown * 42;
     shown++;
     if (yy > 430) break;
-    gfx->fillRoundRect(photo ? 8 : X0, yy, photo ? 784 : 676, 38, 8, COL_PANEL);
+    if (paintChrome) gfx->fillRoundRect(photo ? 8 : X0, yy, photo ? 784 : 676, 38, 8, COL_PANEL);
     char mag[12], mid[24];
     snprintf(mag, sizeof(mag), "M%.1f", quakes[i].mag);
-    gfx->setTextSize(2);
     gfx->setTextColor(quakes[i].mag >= 5 ? COL_CORAL : COL_HOT, COL_PANEL);
-    gfx->setCursor(X0 + 10, yy + 10);
-    gfx->print(mag);
+    fieldLeft(X0 + 10, yy + 10, 2, mag, 6);
     snprintf(mid, sizeof(mid), "%d mi   %.0f km", quakes[i].miles, quakes[i].depth);
     gfx->setTextColor(COL_MUTE, COL_PANEL);
-    gfx->setCursor(X0 + 90, yy + 10);
-    gfx->print(mid);
+    fieldLeft(X0 + 90, yy + 10, 2, mid, 16);
     gfx->setTextColor(COL_INK, COL_PANEL);
     char cut[28];
     strlcpy(cut, quakes[i].place, sizeof(cut));
-    rightText(cut, X0 + 660, yy + 10, 2);
+    fieldRight(X0 + 660, yy + 10, 2, cut, 18);
   }
   if (!shown) {
     gfx->setTextColor(COL_MUTE, COL_BG);
@@ -2295,10 +2383,12 @@ void drawQuake() {
     gfx->setCursor(photo ? 16 : X0, y0);
     gfx->print(!placeSet ? "set a place" : (!quakeOk ? "waiting" : "none today"));
   }
-  gfx->setTextSize(1);
-  gfx->setTextColor(COL_MUTE, COL_BG);
-  gfx->setCursor(X0, 464);
-  gfx->print("a list of recent earthquakes    not a warning alarm");
+  if (paintChrome) {
+    gfx->setTextSize(1);
+    gfx->setTextColor(COL_MUTE, COL_BG);
+    gfx->setCursor(X0, 464);
+    gfx->print("a list of recent earthquakes    not a warning alarm");
+  }
 }
 
 void drawQuakeFact() {
@@ -2358,7 +2448,7 @@ void drawLaunch() {
   }
   for (int i = 0; i < nLaunch; i++) {
     int y = 52 + i * 104;
-    gfx->fillRoundRect(X0, y, 676, 96, 12, COL_PANEL);
+    if (paintChrome) gfx->fillRoundRect(X0, y, 676, 96, 12, COL_PANEL);
     gfx->setTextColor(COL_INK, COL_PANEL);
     gfx->setTextSize(2);
     gfx->setCursor(X0 + 16, y + 10);
@@ -2430,14 +2520,14 @@ void drawPlace() {
   pageClear();
   drawRail();
   drawBack("PLACE");
-  gfx->fillRoundRect(X0, 52, 500, 42, 8, COL_PANEL);
-  gfx->drawRoundRect(X0, 52, 500, 42, 8, COL_HOT);
+  if (paintChrome) {
+    gfx->fillRoundRect(X0, 52, 500, 42, 8, COL_PANEL);
+    gfx->drawRoundRect(X0, 52, 500, 42, 8, COL_HOT);
+  }
   const char *shown = placeQuery[0] ? placeQuery : "city or ZIP";
   int qSz = ((int)strlen(shown) * 12 > 470) ? 1 : 2;
-  gfx->setTextSize(qSz);
   gfx->setTextColor(placeQuery[0] ? COL_INK : COL_MUTE, COL_PANEL);
-  gfx->setCursor(X0 + 12, qSz == 2 ? 64 : 66);
-  gfx->print(shown);
+  fieldLeft(X0 + 12, qSz == 2 ? 64 : 66, qSz, shown, qSz == 2 ? 28 : 40);
   chip(624, 52, 160, 42, "SEARCH", true);
   if (placeMsg[0] && !nHits) {
     gfx->setTextColor(COL_MUTE, COL_BG);
@@ -2463,17 +2553,16 @@ void drawWifi() {
     gfx->setCursor(570, 16);
     gfx->print(wifiMsg);
   }
-  gfx->fillRoundRect(X0, 52, 676, 40, 8, COL_PANEL);
-  gfx->drawRoundRect(X0, 52, 676, 40, 8, focus == 1 ? COL_HOT : COL_LINE);
-  gfx->setTextSize(2);
+  if (paintChrome) {
+    gfx->fillRoundRect(X0, 52, 676, 40, 8, COL_PANEL);
+    gfx->drawRoundRect(X0, 52, 676, 40, 8, focus == 1 ? COL_HOT : COL_LINE);
+    gfx->fillRoundRect(X0, 100, 676, 40, 8, COL_PANEL);
+    gfx->drawRoundRect(X0, 100, 676, 40, 8, focus == 2 ? COL_HOT : COL_LINE);
+  }
   gfx->setTextColor(wifiSsid[0] ? COL_INK : COL_MUTE, COL_PANEL);
-  gfx->setCursor(X0 + 12, 64);
-  gfx->print(wifiSsid[0] ? wifiSsid : "network name");
-  gfx->fillRoundRect(X0, 100, 676, 40, 8, COL_PANEL);
-  gfx->drawRoundRect(X0, 100, 676, 40, 8, focus == 2 ? COL_HOT : COL_LINE);
+  fieldLeft(X0 + 12, 64, 2, wifiSsid[0] ? wifiSsid : "network name", 32);
   gfx->setTextColor(wifiPass[0] ? COL_INK : COL_MUTE, COL_PANEL);
-  gfx->setCursor(X0 + 12, 112);
-  gfx->print(wifiPass[0] ? wifiPass : "password");
+  fieldLeft(X0 + 12, 112, 2, wifiPass[0] ? wifiPass : "password", 32);
   int rows = nScan - scanTop;
   if (rows > 4) rows = 4;
   if (scanOn) {
@@ -2545,6 +2634,7 @@ void drawAbout() {
   gfx->setCursor(X0, 160);
   gfx->print("Weather, planes, quakes, and the night sky.");
   gfx->setTextColor(otaNewer ? COL_HOT : COL_INK, COL_BG);
+  gfx->fillRect(X0, 208, PW - X0, 20, COL_BG);
   gfx->setCursor(X0, 210);
   gfx->print(otaMsg[0] ? otaMsg : "Tap check for a newer copy.");
   if (otaPct >= 0) {
@@ -2571,6 +2661,7 @@ void drawMore() {
   for (int i = 0; i < 6; i++) {
     int x = X0 + (i % 2) * 348;
     int y = 20 + (i / 2) * 150;
+    if (!paintChrome) continue;
     gfx->fillRoundRect(x, y, 332, 134, 14, COL_PANEL);
     gfx->drawRoundRect(x, y, 332, 134, 14, COL_LINE);
     gfx->setTextColor(COL_HOT, COL_PANEL);
@@ -2595,6 +2686,7 @@ void drawCurrent() {
   static int painted = -1;
   paintFresh = (painted != (int)page);
   painted = (int)page;
+  if (paintFresh || paintWash) paintChrome = true;
   if (dataMux) xSemaphoreTake(dataMux, portMAX_DELAY);
   if (page == PG_NOW) drawNow();
   else if (page == PG_WEEK) drawWeek();
@@ -2617,6 +2709,8 @@ void drawCurrent() {
   else if (page == PG_LAUNCH) drawLaunch();
   else if (page == PG_QFACT) drawQuakeFact();
   if (dataMux) xSemaphoreGive(dataMux);
+  paintChrome = false;
+  paintWash = false;
 }
 
 bool copyQuoted(const char *p, char *out, int n) {
@@ -2780,6 +2874,7 @@ void pullFind() {
   nHits = 0;
   if (!packBuf || !httpGet(url, packBuf, 6000)) {
     strlcpy(placeMsg, "search failed", sizeof(placeMsg));
+    paintChrome = true;
     needDraw = true;
     return;
   }
@@ -2809,6 +2904,7 @@ void pullFind() {
   if (!n) strlcpy(placeMsg, "nothing in the US", sizeof(placeMsg));
   else placeMsg[0] = 0;
   if (dataMux) xSemaphoreGive(dataMux);
+  paintChrome = true;
   needDraw = true;
 }
 
@@ -2931,6 +3027,10 @@ void pullPack() {
     dayCode[i] = (int)lroundf(dc[i]);
     dayPop[i] = dp[i] == MISS ? -1 : (int)lroundf(dp[i]);
     dayRain[i] = dr[i] == MISS ? 0 : dr[i];
+    bool wet = (dayCode[i] >= 51 && dayCode[i] <= 67) || (dayCode[i] >= 71 && dayCode[i] <= 77) ||
+               (dayCode[i] >= 80 && dayCode[i] <= 82) || dayCode[i] == 85 || dayCode[i] == 86 ||
+               dayCode[i] >= 95;
+    if (wet && dayRain[i] < 0.05f && (dayPop[i] < 0 || dayPop[i] < 20)) dayCode[i] = 2;
     dayWday[i] = wdays[i];
   }
   if (nDay > 0) rainToday = dayRain[0];
@@ -2940,6 +3040,7 @@ void pullPack() {
   if (dataMux) xSemaphoreGive(dataMux);
   savePrefs();
   netPaint = true;
+  wxPaint = true;
 }
 
 void pullAqi() {
@@ -3918,6 +4019,7 @@ void onTap(int x, int y) {
         if (focus == 1) typeInto(wifiSsid, sizeof(wifiSsid), keyCode[i], keyCh[i]);
         else typeInto(wifiPass, sizeof(wifiPass), keyCode[i], keyCh[i]);
       }
+      paintChrome = true;
       needDraw = true;
       return;
     }
@@ -3927,6 +4029,7 @@ void onTap(int x, int y) {
       pinOn = false;
       strlcpy(pinSeen, pinText, sizeof(pinSeen));
       savePrefs();
+      paintChrome = true;
       needDraw = true;
       return;
     }
@@ -3951,8 +4054,9 @@ void onTap(int x, int y) {
         nPlane = 0;
         planePick = -1;
         savePrefs();
-        askNet(NET_PLANE);
+        askNetFirst(NET_PLANE);
         lastPlane = millis();
+        paintChrome = true;
         needDraw = true;
       }
     }
@@ -3964,6 +4068,7 @@ void onTap(int x, int y) {
         askNet(NET_PLANE);
         lastPlane = millis();
       }
+      paintChrome = true;
       needDraw = true;
       return;
     }
@@ -3989,6 +4094,7 @@ void onTap(int x, int y) {
         askNet(NET_PLANE);
         lastPlane = millis();
       }
+      paintChrome = true;
       needDraw = true;
     }
     return;
@@ -4016,6 +4122,7 @@ void onTap(int x, int y) {
       strlcpy(placeMsg, "searching", sizeof(placeMsg));
       nHits = 0;
       askNet(NET_FIND);
+      paintChrome = true;
       needDraw = true;
       return;
     }
@@ -4034,9 +4141,7 @@ void onTap(int x, int y) {
       tideBestKm = 99999.0f;
       lastPassBuild = 0;
       savePrefs();
-      page = PG_NOW;
-      noteLinked();
-      needDraw = true;
+      ESP.restart();
       return;
     }
   }
@@ -4072,6 +4177,7 @@ void onTap(int x, int y) {
         wifiMsg[0] = 0;
       }
     }
+    paintChrome = true;
     needDraw = true;
     return;
   }
@@ -4112,6 +4218,7 @@ void onTap(int x, int y) {
       quakeBack = PG_QUAKE;
       page = PG_QFACT;
     }
+    paintChrome = true;
     needDraw = true;
     return;
   }
@@ -4131,6 +4238,7 @@ void onTap(int x, int y) {
   }
   if (page == PG_SETUP) {
     bool wasTide = showTide;
+    bool wasDay = dayMode;
     if (inRect(x, y, 250, 46, 140, 36)) dayMode = false;
     else if (inRect(x, y, 404, 46, 140, 36)) dayMode = true;
     else if (inRect(x, y, 250, 90, 120, 36)) blLevel = 0;
@@ -4157,6 +4265,8 @@ void onTap(int x, int y) {
     cols();
     applyBl();
     savePrefs();
+    if (dayMode != wasDay) paintWash = true;
+    paintChrome = true;
     needDraw = true;
     return;
   }
@@ -4169,6 +4279,7 @@ void onTap(int x, int y) {
     } else if (otaNewer && inRect(x, y, 420, 300, 280, 52) && !otaBusy) {
       askNet(NET_OTA);
     }
+    paintChrome = true;
     needDraw = true;
   }
 }
@@ -4223,6 +4334,7 @@ void pollScan() {
   WiFi.scanDelete();
   scanOn = false;
   scanTop = 0;
+  paintChrome = true;
   needDraw = true;
 }
 
@@ -4250,11 +4362,21 @@ void connectWifi() {
     drawCurrent();
     return;
   }
+  page = placeSet ? PG_NOW : PG_PLACE;
+  drawCurrent();
+  if (!placeSet) return;
+  delay(3000);
   configTime(0, 0, "pool.ntp.org", "time.nist.gov");
   applyPlaceTz();
-  page = placeSet ? PG_NOW : PG_PLACE;
   noteLinked();
-  drawCurrent();
+}
+
+void *psAlloc(size_t n) {
+  size_t bytes = (n + 63u) & ~63u;
+  bytes += 1024;
+  void *p = heap_caps_aligned_alloc(64, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!p) p = ps_malloc(bytes);
+  return p;
 }
 
 void setup() {
@@ -4265,6 +4387,9 @@ void setup() {
   dataMux = xSemaphoreCreateMutex();
   jobMux = xSemaphoreCreateMutex();
   boardIoBegin();
+  static uint8_t *screenGapBefore = nullptr;
+  static uint8_t *screenGapAfter = nullptr;
+  if (!screenGapBefore) screenGapBefore = (uint8_t *)psAlloc(1024);
   rgbBus = new Arduino_ESP32RGBPanel(
       5, 3, 46, 7,
       1, 2, 42, 41, 40,
@@ -4279,6 +4404,7 @@ void setup() {
     gfx = nullptr;
     return;
   }
+  if (!screenGapAfter) screenGapAfter = (uint8_t *)psAlloc(1024);
   gfx->setTextWrap(false);
   cols();
   loadCraft(0, SATS[0].l1, SATS[0].l2);
@@ -4308,14 +4434,11 @@ void loop() {
     wifiOk = WiFi.status() == WL_CONNECTED;
     savePrefs();
     if (wifiOk) {
-      configTime(0, 0, "pool.ntp.org", "time.nist.gov");
-      applyPlaceTz();
-      noteLinked();
-      page = placeSet ? PG_NOW : PG_PLACE;
-    } else {
-      strlcpy(wifiMsg, "no join", sizeof(wifiMsg));
-      page = PG_WIFI;
+      ESP.restart();
+      return;
     }
+    strlcpy(wifiMsg, "no join", sizeof(wifiMsg));
+    page = PG_WIFI;
     needDraw = true;
   }
   static bool held = false;
@@ -4365,9 +4488,21 @@ void loop() {
     needDraw = true;
   }
   queueRefresh();
-  if (netPaint && !netBusy && nJob == 0) {
-    netPaint = false;
-    needDraw = true;
+  if (wxPaint) {
+    wxPaint = false;
+    if (page == PG_NOW || page == PG_WEEK) needDraw = true;
+  }
+  if (netPaint && !netBusy && !otaBusy) {
+    bool idle = true;
+    if (jobMux) {
+      xSemaphoreTake(jobMux, portMAX_DELAY);
+      idle = nJob == 0;
+      xSemaphoreGive(jobMux);
+    }
+    if (idle) {
+      netPaint = false;
+      if (pageShowsNet()) needDraw = true;
+    }
   }
   if (needDraw) {
     needDraw = false;
