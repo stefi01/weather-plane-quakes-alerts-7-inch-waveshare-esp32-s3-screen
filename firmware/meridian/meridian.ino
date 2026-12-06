@@ -246,6 +246,7 @@ bool otaNewer = false;
 volatile bool needDraw = true;
 volatile bool netPaint = false;
 volatile bool wxPaint = false;
+volatile bool planePaint = false;
 volatile bool netBusy = false;
 bool paintFresh = true;
 bool paintChrome = true;
@@ -267,13 +268,43 @@ char keyCh[48];
 int nKeys = 0;
 uint32_t lastPack = 0, lastPlane = 0, lastQuake = 0, lastIss = 0, lastLaunch = 0, lastKp = 0, lastOtaDraw = 0;
 
-volatile int blDuty = 10;
-TaskHandle_t blTask = nullptr;
-
 struct I2cHold {
   I2cHold() { if (i2cLock) xSemaphoreTake(i2cLock, portMAX_DELAY); }
   ~I2cHold() { if (i2cLock) xSemaphoreGive(i2cLock); }
 };
+
+int shadeNum() {
+  if (blLevel <= 0) return 5;
+  if (blLevel == 1) return 6;
+  return 8;
+}
+
+uint16_t shade565(uint16_t c) {
+  int num = shadeNum();
+  if (num >= 8) return c;
+  int r = ((c >> 11) & 31) * num / 8;
+  int g = ((c >> 5) & 63) * num / 8;
+  int b = (c & 31) * num / 8;
+  return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
+#undef RGB565
+#define RGB565(r, g, b) shade565((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))
+
+void paintBits(int16_t x, int16_t y, uint16_t *bitmap, uint16_t w, uint16_t h) {
+  if (!gfx || !bitmap || w < 1 || h < 1) return;
+  if (shadeNum() >= 8) {
+    gfx->draw16bitRGBBitmap(x, y, bitmap, w, h);
+    return;
+  }
+  static uint16_t line[800];
+  if (w > 800) w = 800;
+  for (uint16_t row = 0; row < h; row++) {
+    uint16_t *src = bitmap + (uint32_t)row * w;
+    for (uint16_t i = 0; i < w; i++) line[i] = shade565(src[i]);
+    gfx->draw16bitRGBBitmap(x, y + row, line, w, 1);
+  }
+}
 
 void cols() {
   if (dayMode) {
@@ -369,11 +400,18 @@ void ch422Bit(int bit, bool on) {
   Wire.endTransmission();
 }
 
+void lcdResetPulse() {
+  ch422Bit(EXIO_LCD_RST, false);
+  delay(20);
+  ch422Bit(EXIO_LCD_RST, true);
+  delay(120);
+}
+
 void boardIoBegin() {
   Wire.begin(TOUCH_SDA, TOUCH_SCL);
   ch422Write(CH422_WR_SET, 0x01);
   delay(2);
-  ch422Io = (uint8_t)((1u << EXIO_TP_RST) | (1u << EXIO_LCD_RST) | (1u << EXIO_SD_CS));
+  ch422Io = (uint8_t)((1u << EXIO_TP_RST) | (1u << EXIO_LCD_RST) | (1u << EXIO_LCD_BL) | (1u << EXIO_SD_CS));
   ch422Flush();
   pinMode(TOUCH_INT, OUTPUT);
   digitalWrite(TOUCH_INT, LOW);
@@ -382,35 +420,14 @@ void boardIoBegin() {
   ch422Bit(EXIO_TP_RST, true);
   delay(50);
   pinMode(TOUCH_INT, INPUT);
-  ch422Bit(EXIO_LCD_RST, false);
-  delay(20);
-  ch422Bit(EXIO_LCD_RST, true);
-  delay(120);
-}
-
-void blPwm(void *) {
-  for (;;) {
-    int duty = blDuty;
-    if (duty >= 10) {
-      ch422Bit(EXIO_LCD_BL, true);
-      vTaskDelay(pdMS_TO_TICKS(20));
-      continue;
-    }
-    if (duty < 1) duty = 1;
-    ch422Bit(EXIO_LCD_BL, true);
-    vTaskDelay(pdMS_TO_TICKS(duty));
-    if (blDuty >= 10) continue;
-    ch422Bit(EXIO_LCD_BL, false);
-    vTaskDelay(pdMS_TO_TICKS(10 - duty));
-  }
+  lcdResetPulse();
+  lcdResetPulse();
 }
 
 void applyBl() {
-  if (blLevel <= 0) blDuty = 3;
-  else if (blLevel == 1) blDuty = 6;
-  else blDuty = 10;
-  if (blDuty >= 10) ch422Bit(EXIO_LCD_BL, true);
-  if (!blTask) xTaskCreatePinnedToCore(blPwm, "blpwm", 4096, nullptr, 2, &blTask, 0);
+  if (!i2cLock) i2cLock = xSemaphoreCreateMutex();
+  ch422Bit(EXIO_LCD_BL, true);
+  cols();
 }
 
 void applyPlaceTz() {
@@ -841,7 +858,7 @@ void noteLinked() {
   askNet(NET_PACK);
   askNet(NET_AQI);
   askNet(NET_ALERT);
-  askNet(NET_PLANE);
+  askNetFirst(NET_PLANE);
   askNet(NET_QUAKE);
   askNet(NET_ISS);
   askNet(NET_LAUNCH);
@@ -1300,13 +1317,12 @@ void drawAir() {
     snprintf(lab, sizeof(lab), "%d", ranges[i]);
     chip(500 + i * 96, 8, 88, 36, lab, rangeNm == ranges[i]);
   }
+  gfx->fillRect(X0, 56, 360, 8 * 46, COL_BG);
   int shown = nPlane < 8 ? nPlane : 8;
   for (int i = 0; i < shown; i++) {
     int y = 56 + i * 46;
-    if (paintChrome) {
-      gfx->fillRoundRect(X0, y, 360, 42, 8, COL_PANEL);
-      if (i == planePick) gfx->drawRoundRect(X0, y, 360, 42, 8, COL_CORAL);
-    }
+    gfx->fillRoundRect(X0, y, 360, 42, 8, COL_PANEL);
+    if (i == planePick) gfx->drawRoundRect(X0, y, 360, 42, 8, COL_CORAL);
     gfx->setTextColor(COL_INK, COL_PANEL);
     fieldLeft(X0 + 10, y + 4, 2, planes[i].call[0] ? planes[i].call : planes[i].hex, 12);
     char sub[32], alt[16];
@@ -1324,8 +1340,7 @@ void drawAir() {
   }
   if (!shown) {
     gfx->setTextColor(COL_MUTE, COL_BG);
-    gfx->setCursor(X0, 80);
-    gfx->print(!placeSet ? "set a place" : (!planesOk ? "waiting" : "quiet sky"));
+    fieldLeft(X0, 80, 2, !placeSet ? "set a place" : (!planesOk ? "waiting" : "quiet sky"), 11);
   }
   int cx = 640, cy = 270, R = 150;
   static int blipX[24], blipY[24], blipR[24];
@@ -1353,7 +1368,7 @@ void drawAir() {
   for (int i = 0; i < nPlane; i++) {
     if (!planes[i].hasPos || rangeNm <= 0) continue;
     float frac = planes[i].dist / (float)rangeNm;
-    if (frac > 1) frac = 1;
+    if (frac > 1) continue;
     float brg = bearing(placeLat, placeLon, planes[i].lat, planes[i].lon);
     int px = cx + (int)(sinf(brg) * frac * (R - 14));
     int py = cy - (int)(cosf(brg) * frac * (R - 14));
@@ -1416,7 +1431,7 @@ bool jpgBlit(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t *bitmap) {
     return 1;
   }
   if (!gfx || y >= PH) return 0;
-  gfx->draw16bitRGBBitmap(x, y, bitmap, w, h);
+  paintBits(x, y, bitmap, w, h);
   return 1;
 }
 
@@ -1472,7 +1487,7 @@ void paintIss(int x0, int y0, int bw, int bh) {
       }
       row[i] = c;
     }
-    gfx->draw16bitRGBBitmap(x0, y0 + j, row, bw, 1);
+    paintBits(x0, y0 + j, row, (uint16_t)bw, 1);
     if ((j & 15) == 15) delay(0);
   }
   free(row);
@@ -3122,8 +3137,9 @@ void fillScratch(const char *obj, const char *end) {
 
 bool pullPlanesUrl(const char *fmt) {
   if (!packBuf || !placeSet) return false;
+  int wantNm = rangeNm;
   char url[160];
-  snprintf(url, sizeof(url), fmt, placeLat, placeLon, rangeNm);
+  snprintf(url, sizeof(url), fmt, placeLat, placeLon, wantNm);
   if (!httpGet(url, packBuf, 16000)) return false;
   Plane tmp[12];
   int n = 0;
@@ -3150,6 +3166,13 @@ bool pullPlanesUrl(const char *fmt) {
       p = e + 1;
     }
   }
+  int keep = 0;
+  for (int i = 0; i < n; i++) {
+    if (!tmp[i].hasPos || tmp[i].dist > (float)wantNm) continue;
+    if (keep != i) tmp[keep] = tmp[i];
+    keep++;
+  }
+  n = keep;
   for (int i = 0; i < n; i++) {
     for (int j = i + 1; j < n; j++) {
       if (tmp[j].dist < tmp[i].dist) {
@@ -3173,12 +3196,14 @@ bool pullPlanesUrl(const char *fmt) {
       if (!tmp[want].kind[0]) strlcpy(typeMiss, hex, sizeof(typeMiss));
     }
   }
+  if (wantNm != rangeNm) return false;
   if (dataMux) xSemaphoreTake(dataMux, portMAX_DELAY);
   nPlane = n;
   for (int i = 0; i < n; i++) planes[i] = tmp[i];
   planesOk = true;
   if (dataMux) xSemaphoreGive(dataMux);
   netPaint = true;
+  planePaint = true;
   return true;
 }
 
@@ -4002,6 +4027,10 @@ void onTap(int x, int y) {
     if (i > 4) i = 4;
     const int dest[] = {PG_NOW, PG_WEEK, PG_AIR, PG_SKY, PG_MORE};
     page = dest[i];
+    if (page == PG_AIR && placeSet && !planesOk) {
+      askNetFirst(NET_PLANE);
+      lastPlane = millis();
+    }
     needDraw = true;
     return;
   }
@@ -4077,7 +4106,7 @@ void onTap(int x, int y) {
     for (int i = 0; i < nPlane; i++) {
       if (!planes[i].hasPos || rangeNm <= 0) continue;
       float frac = planes[i].dist / (float)rangeNm;
-      if (frac > 1) frac = 1;
+      if (frac > 1) continue;
       float brg = bearing(placeLat, placeLon, planes[i].lat, planes[i].lon);
       int px = cx + (int)(sinf(brg) * frac * (R - 14));
       int py = cy - (int)(cosf(brg) * frac * (R - 14));
@@ -4239,6 +4268,7 @@ void onTap(int x, int y) {
   if (page == PG_SETUP) {
     bool wasTide = showTide;
     bool wasDay = dayMode;
+    int wasBl = blLevel;
     if (inRect(x, y, 250, 46, 140, 36)) dayMode = false;
     else if (inRect(x, y, 404, 46, 140, 36)) dayMode = true;
     else if (inRect(x, y, 250, 90, 120, 36)) blLevel = 0;
@@ -4265,7 +4295,7 @@ void onTap(int x, int y) {
     cols();
     applyBl();
     savePrefs();
-    if (dayMode != wasDay) paintWash = true;
+    if (dayMode != wasDay || blLevel != wasBl) paintWash = true;
     paintChrome = true;
     needDraw = true;
     return;
@@ -4345,6 +4375,9 @@ void connectWifi() {
     page = PG_WIFI;
     focus = 1;
     drawCurrent();
+    lcdResetPulse();
+    lcdResetPulse();
+    drawCurrent();
     return;
   }
   drawLinking();
@@ -4356,6 +4389,8 @@ void connectWifi() {
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000) delay(50);
   wifiBusy = false;
   wifiOk = WiFi.status() == WL_CONNECTED;
+  lcdResetPulse();
+  lcdResetPulse();
   if (!wifiOk) {
     page = placeSet ? PG_NOW : PG_WIFI;
     strlcpy(wifiMsg, "no join", sizeof(wifiMsg));
@@ -4437,6 +4472,8 @@ void loop() {
       ESP.restart();
       return;
     }
+    lcdResetPulse();
+    lcdResetPulse();
     strlcpy(wifiMsg, "no join", sizeof(wifiMsg));
     page = PG_WIFI;
     needDraw = true;
@@ -4491,6 +4528,10 @@ void loop() {
   if (wxPaint) {
     wxPaint = false;
     if (page == PG_NOW || page == PG_WEEK) needDraw = true;
+  }
+  if (planePaint) {
+    planePaint = false;
+    if (page == PG_AIR) needDraw = true;
   }
   if (netPaint && !netBusy && !otaBusy) {
     bool idle = true;
